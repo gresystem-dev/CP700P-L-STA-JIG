@@ -9,8 +9,8 @@ to the ledger before it goes to the board, so a board that fails later keeps its
 run on the same MAC gets the same serial back, and no other board ever gets it.
 Losing the ledger loses the uniqueness - back it up with the records.
 
-Each jig PC has its own ledger and does not see the others: every PC must issue from its own,
-non-overlapping range (start..end). Two PCs on the same range hand out the same numbers.
+Each jig PC has its own ledger and does not see the others. Which numbers each PC uses is up to the
+production manager, through the start number (user, 2026-12-02: no range limit in the program).
 """
 import contextlib
 import csv
@@ -96,9 +96,9 @@ class Ledger:
         with open(self.path, newline="", encoding="utf-8") as f:
             return self._load(f)[0].get(norm_mac(mac))
 
-    def issue(self, mac, operator, board_sn=None, start=PRODUCT[0], end=PRODUCT[1]):
-        """The one product serial for this MAC: the ledger's, or the lowest free one in start..end
-        (this PC's range), written now.
+    def issue(self, mac, operator, board_sn=None, start=PRODUCT[0]):
+        """The one product serial for this MAC: the ledger's, or the lowest free one >= start,
+        written now.
 
         board_sn is what the board holds now. A product serial on the board must be the ledger's
         for this MAC - otherwise the board was numbered somewhere else and is refused."""
@@ -106,11 +106,11 @@ class Ledger:
         os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
         try:
             with locked(self.path):
-                return self._issue(mac, operator, board_sn, start, end)
+                return self._issue(mac, operator, board_sn, start)
         except PermissionError as e:   # Windows: the ledger is open in Excel
             raise SerialError(f"발급 대장을 열지 못함 — Excel 등에서 열려 있으면 저장하지 말고 닫으세요 ({e})")
 
-    def _issue(self, mac, operator, board_sn, start, end):
+    def _issue(self, mac, operator, board_sn, start):
         with open(self.path, "a+", newline="", encoding="utf-8") as f:
             by_mac, by_sn = self._load(f)
             have = by_mac.get(mac)
@@ -120,13 +120,13 @@ class Ledger:
                 raise SerialError(f"보드에 이미 시리얼 {board_sn} 이 있음({why}) — 확인 전에는 발급하지 않음")
             if have:
                 return have, False
-            if not PRODUCT[0] <= int(start) <= int(end) <= PRODUCT[1]:
-                raise SerialError(f"제품 번호 범위 {start}~{end} 가 {PRODUCT[0]}~{PRODUCT[1]} 안이 아님")
+            if not PRODUCT[0] <= int(start) <= PRODUCT[1]:
+                raise SerialError(f"제품 시작 번호 {start} 는 {PRODUCT[0]}~{PRODUCT[1]} 가 아님")
             nxt = int(start)
             while f"{nxt:06d}" in by_sn:
                 nxt += 1
-            if nxt > int(end):
-                raise SerialError(f"제품 시리얼이 {start}~{end} 에서 모두 발급됨")
+            if nxt > PRODUCT[1]:
+                raise SerialError(f"제품 시리얼이 {start}~{PRODUCT[1]} 에서 모두 발급됨")
             sn = f"{nxt:06d}"
             if f.tell() == 0:
                 f.write(",".join(FIELDS) + "\r\n")

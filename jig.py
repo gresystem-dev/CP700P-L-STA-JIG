@@ -29,11 +29,12 @@ CONF = os.path.join(CONF_DIR, "settings.json")
 DEFAULTS = {
     # firmware: a release from GitHub firmware-released (downloaded once into fw_root/<tag>/) or a
     # local pack_firmware.py folder (fw_dir) - 2026-10-28
-    "fw_source": "github", "fw_tag": "", "fw_root": os.path.expanduser("~/cp700pl_jig/firmware"),
+    # The version a new PC starts with, also when a higher one is released (user, 2026-12-02).
+    "fw_source": "github", "fw_tag": "cp700pl-standalone-v1.1.2", "fw_root": os.path.expanduser("~/cp700pl_jig/firmware"),
     "fw_dir": "", "flash": True, "operator": "", "sn_mode": "product", "serial": "600000",
-    # This PC's own product range. No default start: a new PC has an empty ledger and would issue
-    # numbers another jig PC has already shipped (2026-12-02).
-    "sn_start": "", "sn_end": str(SN.PRODUCT[1]),
+    # No default start: a new PC has an empty ledger and would issue numbers another jig PC has
+    # already shipped. The production manager decides the number (2026-12-02).
+    "sn_start": "",
     # Typed once on each PC (settings.json): this program is in a public repository, so it carries
     # no password or default network of the shipped chargers (2026-12-02).
     "web_user": "admin", "web_pass": "", "ap_pass": "",
@@ -178,9 +179,6 @@ class Jig(tk.Tk):
         # typed in the internal box while the mode was product).
         sn_entry = ttk.Entry(sn, width=8)
         sn_entry.pack(side="left")
-        sn_end = ttk.Frame(sn)   # product mode only
-        ttk.Label(sn_end, text="~").pack(side="left")
-        ttk.Entry(sn_end, width=8, textvariable=self.v["sn_end"]).pack(side="left")
         sn_note = ttk.Label(sn)
         sn_note.pack(side="left", padx=4)
 
@@ -188,11 +186,7 @@ class Jig(tk.Tk):
             internal = self.v["sn_mode"].get() == "internal"
             sn_entry.configure(textvariable=self.v["serial" if internal else "sn_start"])
             sn_note.configure(text=f"이 번호 그대로 ({SN.INTERNAL[0]}~{SN.INTERNAL[1]}, 대장 안 씀)" if internal
-                              else "이 PC 의 범위 (다른 지그 PC 와 겹치면 안 됨)")
-            if internal:
-                sn_end.pack_forget()
-            else:
-                sn_end.pack(side="left", before=sn_note)
+                              else "시작 번호 — 이 번호부터 빈 번호를 MAC 에 발급")
         self.v["sn_mode"].trace_add("write", sn_mode_changed)
         sn_mode_changed()
         row(1, 3, "시리얼 번호", sn)
@@ -376,11 +370,8 @@ class Jig(tk.Tk):
             return messagebox.showerror("시리얼", f"내부용 시리얼은 {SN.INTERNAL[0]}~{SN.INTERNAL[1]} 입니다. "
                                                  "제품은 '제품(자동 발급)' 을 고르세요.")
         if self.conf["sn_mode"] == "product" and not SN.is_product(self.conf["sn_start"]):
-            return messagebox.showerror("시리얼", f"제품 시작 번호는 {SN.PRODUCT[0]}~{SN.PRODUCT[1]} 입니다.\n"
-                                                 "이 지그 PC 에 배정된 범위를 넣으세요(다른 지그 PC 와 겹치면 안 됩니다).")
-        if self.conf["sn_mode"] == "product" and not (SN.is_product(self.conf["sn_end"])
-                                                      and int(self.conf["sn_start"]) <= int(self.conf["sn_end"])):
-            return messagebox.showerror("시리얼", f"제품 끝 번호는 시작 번호~{SN.PRODUCT[1]} 입니다.")
+            return messagebox.showerror("시리얼", f"제품 시작 번호는 {SN.PRODUCT[0]}~{SN.PRODUCT[1]} 입니다. "
+                                                 "양산 담당자가 정한 번호를 넣으세요.")
         if not self.v_port.get():
             return messagebox.showerror("포트", "포트를 고르세요.")
         users = B.port_users(self.v_port.get())
@@ -623,7 +614,7 @@ class Jig(tk.Tk):
                     how = f"내부용, 출하용 {old} 에서 바꿈(작업자 확인)"
             else:
                 sn, new = SN.Ledger(c["ledger"]).issue(info.get("mac"), c["operator"], info.get("serial"),
-                                                      c["sn_start"], c["sn_end"])
+                                                      c["sn_start"])
                 how = "새로 발급" if new else "이 MAC 의 기존 번호"
         except SN.SerialError as e:
             raise Abort(str(e))
