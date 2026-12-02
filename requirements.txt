@@ -1,0 +1,4 @@
+# install_windows.ps1. esptool 5 renamed the options board.py uses: stay below it.
+pyserial>=3.5
+esptool>=4.7,<5
+certifi
