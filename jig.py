@@ -60,6 +60,7 @@ FLASH_SIZE = 8 * 1024 * 1024
 FS_PART_SIZE = 0x180000       # "spiffs" in partitions.csv
 BAD_RESETS = ("PANIC", "INT_WDT", "TASK_WDT", "WDT", "BROWNOUT")
 WIFI_RSSI_MIN = -75           # dBm at the test AP, jig bench distance
+SLOW_HINT_S = 30              # a wait for the operator has no limit; after this the prompt says how to stop
 # cs5490_v111.cpp: the meter came up only through the 19200-baud SW reset, i.e. the RESET line
 # (MCP23009 GP1 -> R188 -> R32 -> CS5490 /RST) is open. The firmware runs on, the jig fails the
 # board (600003, 2026-10-30: open CS5490_RST trace). Only an ESP-only reset shows it, never the
@@ -342,17 +343,24 @@ class Jig(tk.Tk):
         self.say("…")
         return a == "OK"
 
-    def wait_for(self, text, poll, timeout, every=0.5):
-        """Shows `text`, polls `poll()` (truthy = done) until timeout or the operator gives up."""
+    def wait_for(self, text, poll, timeout=None, every=0.5, hint_after=SLOW_HINT_S):
+        """Shows `text`, polls `poll()` (truthy = done) until timeout or the operator gives up.
+        timeout None: no limit - a step that waits for the operator keeps waiting while they are
+        called away (production, 2026-12-07); after hint_after s the prompt says how to stop."""
         while not self.answer.empty():
             self.answer.get()
         self.say(text, None, "불합격(중지)")
-        end = time.time() + timeout
-        while time.time() < end:
+        t0 = time.time()
+        hinted = False
+        while timeout is None or time.time() < t0 + timeout:
             r = poll()
             if r:
                 self.say("…")
                 return r
+            if timeout is None and not hinted and time.time() > t0 + hint_after:
+                hinted = True
+                self.say(f"{text}\n({hint_after} 초 넘게 기다리는 중 — 조작을 확인하고, 안 되면 [불합격(중지)])",
+                         None, "불합격(중지)")
             try:
                 if self.answer.get(timeout=every) == "NG":
                     break
@@ -433,7 +441,10 @@ class Jig(tk.Tk):
             rec["mac"] = info.get("mac", "")
             rec["version"] = info.get("ver", "")
             b = self.board
-            rec["serial"] = steps.run("시리얼 번호", lambda: self.s_serial(info))
+            # The number is only checked here and issued after every check has passed (production,
+            # 2026-12-07): the labels for the board's two cards are printed after a pass, and a board
+            # that fails keeps no new number.
+            plan = steps.run("시리얼 확인", lambda: self.s_serial_check(info))
             steps.run("정격·모델명(SW1-2)", lambda: self.s_rating(rec))
             steps.run("시각", self.s_time)
             steps.run("웹 계정", lambda: b.cmd("ADMIN", c["web_user"], c["web_pass"])[1] and c["web_user"])
@@ -458,9 +469,16 @@ class Jig(tk.Tk):
             steps.run("출하 정리", lambda: b.cmd("CLEAN", timeout=20)[1])
             cards = [steps.run(f"카드 {n} 등록", lambda n=n: self.s_card(n)) for n in (1, 2)]
             rec["cards"] = " ".join(cards)
+            rec["serial"] = steps.run("시리얼 번호", lambda: self.s_serial(info, plan))
             steps.run("재부팅 확인", lambda: self.s_final(rec, cust_ssid))
             rec["result"] = "OK"
-            self.say(f"합격 — 시리얼 {rec['serial']}. 케이블을 빼고 다음 보드를 연결하세요.")
+            was = info.get("serial") or ""
+            if SN.is_product(was) and was != rec["serial"]:
+                # the board came with another PC's number: the labels must carry the new one
+                self.say(f"합격 — 시리얼 {rec['serial']}\n⚠ 번호가 바뀌었습니다: 보드의 이전 번호 {was} → {rec['serial']}. "
+                         f"카드 라벨은 {rec['serial']} 로 붙이세요. 케이블을 빼고 다음 보드를 연결하세요.")
+            else:
+                self.say(f"합격 — 시리얼 {rec['serial']}. 케이블을 빼고 다음 보드를 연결하세요.")
             if c["sn_mode"] == "internal" and int(c["serial"]) < SN.INTERNAL[1]:
                 nxt = f"{int(c['serial']) + 1:06d}"
                 self.v["serial"].set(nxt)
@@ -597,27 +615,50 @@ class Jig(tk.Tk):
             raise Abort(f"앱 버전 {info.get('ver')} ≠ 패키지 {pkg['version']}")
         return info, f"{ans[3:]} mac {info.get('mac')}"
 
-    def s_serial(self, info):
-        """Internal: the typed number, no ledger. Product: the ledger's serial for this MAC (new from
-        the start number, or the same again)."""
+    def s_serial_check(self, info):
+        """Before the checks: which number this board will get, and every refusal, so that a board
+        that cannot be numbered stops here and not after the whole run. Nothing is written."""
         c = self.conf
+        old = info.get("serial") or ""
+        if c["sn_mode"] == "internal":
+            sn = c["serial"]
+            # A shipping serial on the board is not overwritten silently; internal numbers are
+            # (user, 2026-11-13 - a retest after the +1 below renumbered 600003 to 600004).
+            if SN.is_product(old) and old != sn:
+                if not self.ask(f"보드에 출하용 시리얼 {old} 이 있습니다. 합격하면 내부용 번호 {sn} 로 바꿀까요?",
+                                ok="바꿈", ng="중지"):
+                    raise Abort(f"보드의 출하용 시리얼 {old} 유지 — 중지")
+                return ("internal", sn, f"내부용, 출하용 {old} 에서 바꿈(작업자 확인)"), f"{sn} 예정 (출하용 {old} 에서 바꿈)"
+            return ("internal", sn, "내부용"), f"{sn} 예정 (내부용)"
         try:
-            if c["sn_mode"] == "internal":
-                sn, how = c["serial"], "내부용"
-                # A shipping serial on the board is not overwritten silently; internal numbers are
-                # (user, 2026-11-13 - a retest after the +1 below renumbered 600003 to 600004).
-                old = info.get("serial") or ""
-                if SN.is_product(old) and old != sn:
-                    if not self.ask(f"보드에 출하용 시리얼 {old} 이 있습니다. 내부용 번호 {sn} 로 바꿀까요?",
-                                    ok="바꿈", ng="중지"):
-                        raise Abort(f"보드의 출하용 시리얼 {old} 유지 — 중지")
-                    how = f"내부용, 출하용 {old} 에서 바꿈(작업자 확인)"
-            else:
-                sn, new = SN.Ledger(c["ledger"]).issue(info.get("mac"), c["operator"], info.get("serial"),
-                                                      c["sn_start"])
-                how = "새로 발급" if new else "이 MAC 의 기존 번호"
+            how, sn = SN.Ledger(c["ledger"]).check(info.get("mac"))
         except SN.SerialError as e:
             raise Abort(str(e))
+        # The board's own number counts for nothing: a board numbered on another PC gets this PC's
+        # number, and the operator is told (user, 2026-12-07).
+        moved = SN.is_product(old) and old != sn
+        if how == "ledger":
+            text = f"{sn} (이 PC 에서 이 보드에 준 번호" + (f", 보드의 {old} 에서 바뀜)" if moved else ")")
+        else:
+            text = f"합격하면 이 PC 번호({c['sn_start']}~)로 발급" + (f" — 보드의 {old} 에서 바뀜" if moved else "")
+        return ("product", sn, how), text
+
+    def s_serial(self, info, plan):
+        """After the checks: the number goes to the ledger (product) and to the board."""
+        c = self.conf
+        mode, sn, how = plan
+        old = info.get("serial") or ""
+        if mode == "product":
+            moved = SN.is_product(old)
+            try:
+                sn, how = SN.Ledger(c["ledger"]).issue(info.get("mac"), c["operator"], c["sn_start"],
+                                                      note=f"이전 번호 {old}" if moved else "")
+            except SN.SerialError as e:
+                raise Abort(str(e))
+            how = {"ledger": "이 PC 의 기존 번호", "new": "새로 발급"}[how]
+            if moved and old != sn:
+                how += f", 보드의 {old} 에서 바뀜"
+                self.log(f"[jig] serial {old} -> {sn} (the board's number was not this PC's)")
         self.board.cmd("SN", sn)
         return sn, f"{sn} ({how})"
 
@@ -712,9 +753,9 @@ class Jig(tk.Tk):
     def s_rfid(self):
         seq0 = int(self.board.kv("RFID")["seq"])
         got = self.wait_for("아무 카드나 리더에 대세요.", lambda: (lambda r: r if int(r["seq"]) > seq0 else None)(
-            self.board.kv("RFID")), 30)
+            self.board.kv("RFID")))
         if not got:
-            raise Abort("카드를 읽지 못함")
+            raise Abort("카드를 읽지 못함(작업자 중지)")
         return got["tag"]
 
     def s_meter(self):
@@ -728,22 +769,22 @@ class Jig(tk.Tk):
             raise Abort(f"온도 {t} °C")
         return f"{v} V, {t} °C"
 
-    def diag_until(self, text, cond, timeout):
+    def diag_until(self, text, cond, timeout=None):
         got = self.wait_for(text, lambda: (lambda d: d if cond(d) else None)(self.board.kv("DIAG")), timeout)
         if not got:
             d = self.board.kv("DIAG")
-            raise Abort(f"시간 초과 — pilot {d['pilot']} relay {d['relay']} acline {d['acline']} tx {d['tx']}")
+            raise Abort(f"{'작업자 중지' if timeout is None else '시간 초과'} — pilot {d['pilot']} relay {d['relay']} acline {d['acline']} tx {d['tx']}")
         return got
 
     def s_pilot(self, state, text):
-        d = self.diag_until(text, lambda d: d["pilot"] == state, 30)
+        d = self.diag_until(text, lambda d: d["pilot"] == state)
         return f"pilot {d['pilot']} high {d['high']} low {d['low']}"
 
     def s_pilot_b(self):
         # B: authorized (free-mode test tag), PWM on. The transaction id comes at C, as v1.1.1
         # (WAIT_AUTHORIZATION -> startTransaction on STATE_C) - not here.
         d = self.diag_until("CP 시뮬레이터를 B(차량 연결)로 두세요.",
-                            lambda d: d["pilot"] == "B" and d["out"] == "PWM", 30)
+                            lambda d: d["pilot"] == "B" and d["out"] == "PWM")
         amps = int(d["amps"])
         duty = amps / 0.6
         if not self.ask(f"시뮬레이터의 PWM 듀티가 약 {duty:.1f} % ({amps} A) 인가요?"):
@@ -753,12 +794,12 @@ class Jig(tk.Tk):
     def s_pilot_c(self):
         d = self.diag_until("CP 시뮬레이터를 C(충전 요청)로 두세요.",
                             lambda d: d["pilot"] == "C" and int(d["tx"]) >= 0 and d["relay"] == "1"
-                            and d["acline"] == "0x02", 30)
+                            and d["acline"] == "0x02")
         return f"tx {d['tx']}, relay 닫힘 acline {d['acline']}, {d['volt']} V {d['amp']} A"
 
     def s_relay_open(self):
         d = self.diag_until("CP 시뮬레이터를 A(케이블 분리)로 두세요.",
-                            lambda d: d["pilot"] == "A" and d["relay"] == "0" and d["acline"] == "0x00" and int(d["tx"]) < 0, 40)
+                            lambda d: d["pilot"] == "A" and d["relay"] == "0" and d["acline"] == "0x00" and int(d["tx"]) < 0)
         return f"relay 열림 acline {d['acline']}"
 
     def s_gfi(self):
@@ -767,13 +808,13 @@ class Jig(tk.Tk):
         # 1 s after the line is low again.
         if self.board.kv("DIAG")["gfi"] != "0":
             raise Abort("버튼을 누르기 전부터 누설 감지(gfi=1)")
-        d = self.diag_until("지그의 누설 시험 버튼을 누르세요.", lambda d: d["gfi"] == "1", 40)
-        self.diag_until("누설 시험 버튼을 놓으세요.", lambda d: d["gfi"] == "0", 60)
+        d = self.diag_until("지그의 누설 시험 버튼을 누르세요.", lambda d: d["gfi"] == "1")
+        self.diag_until("누설 시험 버튼을 놓으세요.", lambda d: d["gfi"] == "0")
         return f"감지(relay {d['relay']}), 해제"
 
     def s_estop(self):
-        self.diag_until("비상정지 버튼을 누르세요.", lambda d: d["estop"] == "1", 40)
-        self.diag_until("비상정지 버튼을 풀어 주세요.", lambda d: d["estop"] == "0", 60)
+        self.diag_until("비상정지 버튼을 누르세요.", lambda d: d["estop"] == "1")
+        self.diag_until("비상정지 버튼을 풀어 주세요.", lambda d: d["estop"] == "0")
         return "눌림·해제 감지"
 
     def s_wifi(self, ssid, password):
@@ -786,9 +827,11 @@ class Jig(tk.Tk):
             b.cmd("WIFI", "CLEAR")
             want = lambda w: w["connected"] == "1" and w["default"] == "1"
             text = f"기본 SSID '{self.conf['def_ssid']}' 접속 대기… (시험 AP 를 켜 두세요)"
-        w = self.wait_for(text, lambda: (lambda w: w if want(w) else None)(b.kv("WIFI", "STATUS")), 90, every=2)
+        # no limit either: the operator may have to switch the test AP on (2026-12-07)
+        w = self.wait_for(text, lambda: (lambda w: w if want(w) else None)(b.kv("WIFI", "STATUS")), every=2,
+                          hint_after=90)
         if not w:
-            raise Abort("Wi-Fi 접속 실패")
+            raise Abort("Wi-Fi 접속 실패(작업자 중지)")
         # Radio check once joined: the scan is refused while the station joins or in SoftAP-only mode.
         target = ssid or self.conf["def_ssid"]
         n = 0
@@ -808,13 +851,34 @@ class Jig(tk.Tk):
         return f"{w['ssid']} {w['ip']} {rssi} dBm, 스캔 AP {n} 개"
 
     def s_card(self, n):
-        self.say(f"제품에 넣을 카드 {n} 을 리더에 대세요 (30 초).")
-        # the first answer "CARDREG WAIT" only says the wait is open
-        ok, text = self.board.cmd("CARDREG", timeout=45, expect_ok=False, skip="WAIT")
-        kv = B.parse_kv(text)
-        if not ok:
-            raise Abort(f"카드 {n} 등록 실패: {text}")
-        return kv.get("tag", "?")
+        """The firmware waits 30 s for a card (CARDREG). With no card the jig opens the wait again,
+        until a card or [불합격(중지)] (production, 2026-12-07). The stop takes effect when the open
+        wait ends - the firmware has no command to cut it short."""
+        while not self.answer.empty():
+            self.answer.get()
+        text = f"제품에 넣을 카드 {n} 을 리더에 대세요."
+        t0 = time.time()
+        while True:
+            self.say(text if time.time() < t0 + SLOW_HINT_S else
+                     f"{text}\n(기다리는 중 — 멈추려면 [불합격(중지)], 최대 30 초 뒤 멈춤)", None, "불합격(중지)")
+            # the first answer "CARDREG WAIT" only says the wait is open
+            ok, ans = self.board.cmd("CARDREG", timeout=45, expect_ok=False, skip="WAIT")
+            stop = False
+            while not self.answer.empty():
+                stop = stop or self.answer.get() == "NG"
+            if ok:
+                self.say("…")
+                return B.parse_kv(ans).get("tag", "?")
+            if stop:
+                self.say("…")
+                raise Abort(f"카드 {n} 등록: 작업자 중지 ({ans})")
+            if ans.startswith("CARDREG Timeout") or ans.startswith("CARDREG no answer"):
+                continue
+            if ans.startswith("CARDREG AlreadyRegistered"):
+                text = f"이미 등록된 카드입니다. 제품에 넣을 다른 카드 {n} 을 리더에 대세요."
+                continue
+            self.say("…")
+            raise Abort(f"카드 {n} 등록 실패: {ans}")
 
     def s_final(self, rec, cust_ssid):
         serial, cali = rec["serial"], rec["cali"]
