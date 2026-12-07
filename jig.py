@@ -469,8 +469,11 @@ class Jig(tk.Tk):
             steps.run("출하 정리", lambda: b.cmd("CLEAN", timeout=20)[1])
             cards = [steps.run(f"카드 {n} 등록", lambda n=n: self.s_card(n)) for n in (1, 2)]
             rec["cards"] = " ".join(cards)
-            rec["serial"] = steps.run("시리얼 번호", lambda: self.s_serial(info, plan))
+            # Every check, the reboot one included, before the number (user, 2026-12-07): only a
+            # board that has passed everything gets one. A short second reboot then checks the number.
             steps.run("재부팅 확인", lambda: self.s_final(rec, cust_ssid))
+            rec["serial"] = steps.run("시리얼 번호", lambda: self.s_serial(info, plan))
+            steps.run("번호 확인(재부팅)", lambda: self.s_serial_reboot(rec["serial"]))
             rec["result"] = "OK"
             was = info.get("serial") or ""
             if SN.is_product(was) and was != rec["serial"]:
@@ -631,13 +634,17 @@ class Jig(tk.Tk):
                 return ("internal", sn, f"내부용, 출하용 {old} 에서 바꿈(작업자 확인)"), f"{sn} 예정 (출하용 {old} 에서 바꿈)"
             return ("internal", sn, "내부용"), f"{sn} 예정 (내부용)"
         try:
-            how, sn = SN.Ledger(c["ledger"]).check(info.get("mac"))
+            led = SN.Ledger(c["ledger"])
+            how, sn = led.check(info.get("mac"), old)
+            have = led.lookup(info.get("mac")) if how == "keep" else None
         except SN.SerialError as e:
             raise Abort(str(e))
-        # The board's own number counts for nothing: a board numbered on another PC gets this PC's
-        # number, and the operator is told (user, 2026-12-07).
+        # A board numbered on another PC that this ledger does not know gets this PC's number, and the
+        # operator is told; one this PC numbered differently keeps its own (keep rule, user 2026-12-07).
         moved = SN.is_product(old) and old != sn
-        if how == "ledger":
+        if how == "keep":
+            text = f"{sn} (보드의 번호 유지 — 이 PC 의 이전 번호 {have} 는 버림)"
+        elif how == "ledger":
             text = f"{sn} (이 PC 에서 이 보드에 준 번호" + (f", 보드의 {old} 에서 바뀜)" if moved else ")")
         else:
             text = f"합격하면 이 PC 번호({c['sn_start']}~)로 발급" + (f" — 보드의 {old} 에서 바뀜" if moved else "")
@@ -651,11 +658,16 @@ class Jig(tk.Tk):
         if mode == "product":
             moved = SN.is_product(old)
             try:
-                sn, how = SN.Ledger(c["ledger"]).issue(info.get("mac"), c["operator"], c["sn_start"],
-                                                      note=f"이전 번호 {old}" if moved else "")
+                led = SN.Ledger(c["ledger"])
+                have = led.lookup(info.get("mac"))
+                sn, how = led.issue(info.get("mac"), c["operator"], c["sn_start"], board_sn=old,
+                                    note=f"이전 번호 {old}" if moved else "")   # keep: the ledger writes its own
             except SN.SerialError as e:
                 raise Abort(str(e))
-            how = {"ledger": "이 PC 의 기존 번호", "new": "새로 발급"}[how]
+            if how == "keep":
+                note = f"보드의 번호 유지, 이 PC 의 이전 번호 {have} 는 버림"
+                self.log(f"[jig] serial {sn} kept (this PC had {have} for this MAC)")
+            how = {"ledger": "이 PC 의 기존 번호", "new": "새로 발급", "keep": None}[how] or note
             if moved and old != sn:
                 how += f", 보드의 {old} 에서 바뀜"
                 self.log(f"[jig] serial {old} -> {sn} (the board's number was not this PC's)")
@@ -852,26 +864,36 @@ class Jig(tk.Tk):
 
     def s_card(self, n):
         """The firmware waits 30 s for a card (CARDREG). With no card the jig opens the wait again,
-        until a card or [불합격(중지)] (production, 2026-12-07). The stop takes effect when the open
-        wait ends - the firmware has no command to cut it short."""
+        until a card or [불합격(중지)] (production, 2026-12-07). The stop takes effect at once: the
+        jig stops waiting for the answer (the firmware has no command to cut its wait short; the
+        board is failed and closed, and a retest clears its cards at CLEAN)."""
         while not self.answer.empty():
             self.answer.get()
+        stopped = []
+
+        def stop():
+            while not self.answer.empty():
+                if self.answer.get() == "NG":
+                    stopped.append(True)
+            return bool(stopped)
+
         text = f"제품에 넣을 카드 {n} 을 리더에 대세요."
         t0 = time.time()
         while True:
             self.say(text if time.time() < t0 + SLOW_HINT_S else
-                     f"{text}\n(기다리는 중 — 멈추려면 [불합격(중지)], 최대 30 초 뒤 멈춤)", None, "불합격(중지)")
-            # the first answer "CARDREG WAIT" only says the wait is open
-            ok, ans = self.board.cmd("CARDREG", timeout=45, expect_ok=False, skip="WAIT")
-            stop = False
-            while not self.answer.empty():
-                stop = stop or self.answer.get() == "NG"
+                     f"{text}\n({SLOW_HINT_S} 초 넘게 기다리는 중 — 멈추려면 [불합격(중지)])", None, "불합격(중지)")
+            try:
+                # the first answer "CARDREG WAIT" only says the wait is open
+                ok, ans = self.board.cmd("CARDREG", timeout=45, expect_ok=False, skip="WAIT", cancel=stop)
+            except B.Cancelled:
+                self.say("…")
+                raise Abort(f"카드 {n} 등록: 작업자 중지")
+            if stop():   # pressed as the answer came: the stop wins
+                self.say("…")
+                raise Abort(f"카드 {n} 등록: 작업자 중지 ({ans})")
             if ok:
                 self.say("…")
                 return B.parse_kv(ans).get("tag", "?")
-            if stop:
-                self.say("…")
-                raise Abort(f"카드 {n} 등록: 작업자 중지 ({ans})")
             if ans.startswith("CARDREG Timeout") or ans.startswith("CARDREG no answer"):
                 continue
             if ans.startswith("CARDREG AlreadyRegistered"):
@@ -880,12 +902,13 @@ class Jig(tk.Tk):
             self.say("…")
             raise Abort(f"카드 {n} 등록 실패: {ans}")
 
-    def s_final(self, rec, cust_ssid):
-        serial, cali = rec["serial"], rec["cali"]
+    def reboot_factory(self, text):
+        """EXIT, the ESP-ROM banner, back into factory mode; fails on the CS5490 reset warnings.
+        Returns (INFO, index of the first line of this boot)."""
         b = self.board
         mark = len(b.lines)
         b.cmd("EXIT", timeout=5)
-        self.say("재부팅 확인 중…")
+        self.say(text)
         if not b.wait_line(lambda l: "ESP-ROM" in l, 10):
             raise Abort("재부팅 배너(ESP-ROM)가 보이지 않음")
         try:
@@ -894,11 +917,16 @@ class Jig(tk.Tk):
             self.meter_reset_check(mark)
             raise
         self.meter_reset_check(mark)
-        info = b.kv("INFO")
+        return b.kv("INFO"), mark
+
+    def s_final(self, rec, cust_ssid):
+        """Everything but the serial survives a reboot (the number comes after this, 2026-12-07).
+        Stays in factory mode for SN."""
+        cali = rec["cali"]
+        b = self.board
+        info, mark = self.reboot_factory("재부팅 확인 중…")
         c = self.conf
         problems = []
-        if info.get("serial") != serial:
-            problems.append(f"serial {info.get('serial')}")
         if info.get("current") != rec["current"] or info.get("rated") != rec["current"]:
             problems.append(f"current {info.get('current')} / rated {info.get('rated')}")
         model = rec["model"]
@@ -926,8 +954,15 @@ class Jig(tk.Tk):
                 problems.append("CS5490 교정값 " + (meter[-1].split("cs5490: ")[-1] if meter else "로그 없음"))
         if problems:
             raise Abort("재부팅 후 값이 다름: " + ", ".join(problems))
-        b.cmd("EXIT", timeout=5)
-        return f"serial {info['serial']}, {info['current']} A, {model}, cards 2, history 0"
+        return f"{info['current']} A, {model}, cards 2, history 0"
+
+    def s_serial_reboot(self, sn):
+        """The number survives a reboot; then the board restarts in normal mode."""
+        info, _ = self.reboot_factory("번호 확인 중…")
+        if info.get("serial") != sn:
+            raise Abort(f"재부팅 후 시리얼 {info.get('serial')} ≠ {sn}")
+        self.board.cmd("EXIT", timeout=5)
+        return f"serial {sn}, 일반 모드로 재부팅"
 
 
 class Steps:

@@ -85,6 +85,10 @@ class JigError(Exception):
     pass
 
 
+class Cancelled(JigError):
+    """cmd(cancel=...) gave up waiting at the operator's stop."""
+
+
 class Board:
     """One board on one serial port. Every log line goes to `log(line)`."""
 
@@ -194,9 +198,11 @@ class Board:
                 raise JigError(ans)
         raise JigError("no answer to the factory entry (board running? right port? reset?)")
 
-    def cmd(self, *args, timeout=8, expect_ok=True, skip=None):
+    def cmd(self, *args, timeout=8, expect_ok=True, skip=None, cancel=None):
         """Sends one command, returns (ok, text after OK/NG). Raises on no answer or (expect_ok) NG.
-        skip: answers starting with "<name> <skip>" are progress lines, not the result."""
+        skip: answers starting with "<name> <skip>" are progress lines, not the result.
+        cancel: checked every 0.2 s while waiting; truthy -> Cancelled, without the answer (the
+        board goes on with the command - the operator stopped a long wait such as CARDREG)."""
         name = str(args[0])
         line = " ".join([name] + [encode(a) for a in args[1:]])
         with self.cv:
@@ -219,7 +225,12 @@ class Board:
                 left = end - time.time()
                 if left <= 0:
                     raise JigError(f"{name}: no answer in {timeout} s")
-                self.cv.wait(left)
+                if cancel is None:
+                    self.cv.wait(left)
+                    continue
+                self.cv.wait(min(left, 0.2))
+                if cancel():
+                    raise Cancelled(f"{name}: stopped while waiting")
 
     def kv(self, *args, timeout=8):
         _, text = self.cmd(*args, timeout=timeout)
