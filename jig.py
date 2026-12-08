@@ -14,6 +14,7 @@ import datetime
 import json
 import os
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -449,7 +450,7 @@ class Jig(tk.Tk):
             steps.run("시각", self.s_time)
             steps.run("웹 계정", lambda: b.cmd("ADMIN", c["web_user"], c["web_pass"])[1] and c["web_user"])
             steps.run("SoftAP 비밀번호", lambda: b.cmd("APPASS", c["ap_pass"])[1] and "설정")
-            steps.run("기본 SSID", lambda: b.cmd("DEFNET", c["def_ssid"], c["def_pass"])[1] and c["def_ssid"])
+            defnet_new = steps.run("기본 SSID", self.s_defnet)
             steps.run("보드 자원", self.s_hw)
             rec["cali"] = steps.run("교정값(CALI-DAT)", self.s_cali)
             steps.run("스위치 위치", self.s_switch)
@@ -465,6 +466,8 @@ class Jig(tk.Tk):
             b.cmd("CHARGE", "OFF")
             steps.run("누설(RDC)", self.s_gfi)
             steps.run("비상정지", self.s_estop)
+            if defnet_new:   # the board still looks for the network it booted with (DEFNET: next boot)
+                steps.run("기본 SSID 적용(재부팅)", self.s_defnet_reboot)
             steps.run("Wi-Fi", lambda: self.s_wifi(cust_ssid, cust_pass))
             steps.run("출하 정리", lambda: b.cmd("CLEAN", timeout=20)[1])
             cards = [steps.run(f"카드 {n} 등록", lambda n=n: self.s_card(n)) for n in (1, 2)]
@@ -828,6 +831,23 @@ class Jig(tk.Tk):
         self.diag_until("비상정지 버튼을 누르세요.", lambda d: d["estop"] == "1")
         self.diag_until("비상정지 버튼을 풀어 주세요.", lambda d: d["estop"] == "0")
         return "눌림·해제 감지"
+
+    def s_defnet(self):
+        """DEFNET is saved now and used from the next boot (firmware). Returns whether the board booted
+        with another default SSID: then it reboots before the Wi-Fi step (user, 2026-12-07), or it would
+        look for the old network there. Only the SSID is compared (INFO does not show the password)."""
+        b, c = self.board, self.conf
+        _, t = b.cmd("INFO")
+        m = re.search(r" default_ssid=(.*?) web_user=", t)   # an SSID may hold spaces
+        was = m.group(1) if m else None
+        b.cmd("DEFNET", c["def_ssid"], c["def_pass"])
+        if was == c["def_ssid"]:
+            return False, c["def_ssid"]
+        return True, f"{c['def_ssid']} (보드는 {was or '?'} 로 부팅함 — Wi-Fi 전에 재부팅)"
+
+    def s_defnet_reboot(self):
+        self.reboot_factory(f"기본 SSID '{self.conf['def_ssid']}' 적용 — 재부팅 중…")
+        return "재부팅"
 
     def s_wifi(self, ssid, password):
         b = self.board
