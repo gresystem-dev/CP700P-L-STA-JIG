@@ -97,6 +97,7 @@ class Board:
         self.log = log
         self.ser = None
         self.lines = []
+        self.times = []   # time.monotonic() at which each of `lines` arrived
         self.cv = threading.Condition()
         self.reader = None
         self.stop = False
@@ -145,12 +146,14 @@ class Board:
                 self.log(line)
                 with self.cv:
                     self.lines.append(line)
+                    self.times.append(time.monotonic())
                     self.cv.notify_all()
 
     def reset(self):
         """Hard reset into the application (EN pulse through RTS, IO0 high through DTR)."""
         with self.cv:
             self.lines.clear()
+            self.times.clear()
         self.ser.dtr = False
         # Windows' own driver (usbser.sys) sends an RTS change only with the next DTR one: setting
         # DTR to the same value again pushes it out (esptool does the same). Harmless elsewhere.

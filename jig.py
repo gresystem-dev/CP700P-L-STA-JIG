@@ -9,6 +9,7 @@ resources, LCD, buzzer, RFID, meter, CP A/B/C with the relay, RCD leakage by the
 stop, Wi-Fi scan and join) -> shipping clean-up -> two cards ->
 reboot check -> one CSV line. Passwords and full card numbers are never written to the record.
 """
+import calendar
 import csv
 import datetime
 import json
@@ -66,6 +67,15 @@ SLOW_HINT_S = 30              # a wait for the operator has no limit; after this
 # (MCP23009 GP1 -> R188 -> R32 -> CS5490 /RST) is open. The firmware runs on, the jig fails the
 # board (600003, 2026-10-30: open CS5490_RST trace). Only an ESP-only reset shows it, never the
 # first boot after AC power: both the factory entry and the reboot check are ESP-only resets.
+# RTC (BM8563) against the PC's own elapsed time, never against the board's system clock: the board's
+# SNTP moves that clock by the jig PC's own error (7-8 s on 2026-12-07) and failed good boards (6 of
+# them, 2026-12-05..07), while a stopped RTC read -2 s against it and passed (600127, 600204, 600339),
+# so did RTCs 2-3x too fast (600303, 600611). Reads are whole seconds: +-1 s at each end.
+RTC_WINDOW_S = 3        # "시각": the RTC's advance over this much PC time
+RTC_WINDOW_TOL = 1.5    # stopped: 0 for 3, twice as fast: 6 for 3
+RTC_LONG_TOL = 2.0      # "재부팅 확인": the same RTC minutes later (a good crystal: well under 0.1 s)
+SNTP_STEP = "SNTP: RTC was"   # the firmware set the RTC from NTP (more than ~30 s off); "within" = left as is
+BOARD_UTC_OFFSET = 9 * 3600   # the firmware logs RTC times in its TZ, KST-9 (not the PC's)
 METER_RESCUED = "chip answered only after the SW reset"
 METER_FAILED = "CS5490 did not start"
 
@@ -677,13 +687,65 @@ class Jig(tk.Tk):
         self.board.cmd("SN", sn)
         return sn, f"{sn} ({how})"
 
-    def s_time(self):
-        self.board.cmd("TIME", int(time.time()))
-        time.sleep(2)
+    def rtc_read(self):
+        """(RTC seconds, PC monotonic time right after the answer)."""
         t = self.board.kv("TIME")
-        if abs(int(t["diff"])) > 3 or t.get("trusted") != "1":
-            raise Abort(f"RTC 차이 {t['diff']} s, trusted {t.get('trusted')}")
-        return f"RTC 차이 {t['diff']} s"
+        if t.get("trusted") != "1":
+            raise Abort(f"RTC 를 믿을 수 없음 (trusted {t.get('trusted')}, VL 또는 날짜 이상)")
+        return int(t["rtc"]), time.monotonic()
+
+    def rtc_window(self, secs):
+        """The RTC's advance over secs of PC time -> (advance, PC seconds, last RTC, its PC time).
+        The board's SNTP setting the RTC inside the window spoils it: measured once more."""
+        b = self.board
+        for _ in range(2):
+            mark = len(b.lines)
+            r0, m0 = self.rtc_read()
+            time.sleep(secs)
+            r1, m1 = self.rtc_read()
+            if not any(SNTP_STEP in l for l in b.lines[mark:]):
+                return r1 - r0, m1 - m0, r1, m1
+        raise Abort("RTC 측정 중 보드의 SNTP 가 RTC 를 두 번 고침 — PC 시각(자동 맞춤)을 확인하세요")
+
+    def s_time(self):
+        """Sets the RTC to the PC time, then checks it runs at the PC's rate. Keeps the last reading
+        as the anchor for the reboot check, minutes later."""
+        b = self.board
+        b.cmd("TIME", int(time.time()))
+        adv, secs, r1, m1 = self.rtc_window(RTC_WINDOW_S)
+        if abs(adv - secs) > RTC_WINDOW_TOL:
+            raise Abort(f"RTC 가 {secs:.1f} s 동안 {adv} s 감 ({'멈춤' if adv < secs else '빠름'}) — "
+                        f"RTC 크리스털(32.768 kHz)을 점검하세요")
+        self.rtc_anchor = (r1, m1, len(b.lines))
+        return f"RTC {secs:.1f} s 동안 {adv} s"
+
+    def rtc_recheck(self):
+        """The RTC set in "시각" has kept PC time until now (minutes: a slightly fast or slow RTC
+        shows). Returns (problem or None, text).
+        The board's SNTP sets the RTC when it is more than ~30 s from NTP. Its log line gives the RTC's
+        error then; the anchor carried on by the PC gives the PC's own error at that moment: their
+        difference is the RTC's drift (a good board stepped only because the PC clock is off). The
+        check then goes on from the time SNTP set."""
+        b = self.board
+        r0, m0, mark = self.rtc_anchor
+        notes = []
+        for i in range(mark, len(b.lines)):
+            s = re.search(r"SNTP: RTC was ([-+]?\d+) s off, set to (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", b.lines[i])
+            if not s:
+                continue
+            ntp = calendar.timegm(time.strptime(s.group(2), "%Y-%m-%d %H:%M:%S")) - BOARD_UTC_OFFSET
+            at = b.times[i]
+            pc_err = r0 + (at - m0) - ntp
+            drift = int(s.group(1)) - pc_err
+            text = f"RTC {at - m0:.0f} s 동안 오차 {drift:+.0f} s (보드 SNTP 가 {s.group(1)} s 고침, PC 시계 {pc_err:+.0f} s)"
+            if abs(drift) > RTC_LONG_TOL:
+                return text, text
+            notes.append(f"PC 시계 {pc_err:+.0f} s — 자동 맞춤 확인")
+            r0, m0 = ntp, at
+        r, m = self.rtc_read()
+        err = (r - r0) - (m - m0)
+        text = f"RTC {m - m0:.0f} s 동안 오차 {err:+.1f} s"
+        return (text if abs(err) > RTC_LONG_TOL else None), ", ".join([text] + notes)
 
     def s_cali(self):
         """No CALI-DAT + values set: CAL (the CS5490 takes it at the reboot check). A block already
@@ -972,9 +1034,12 @@ class Jig(tk.Tk):
             meter = [l for l in b.lines[mark:] if "cs5490: Igain" in l]
             if not meter or f"Igain {i} Vgain {v}" not in meter[-1] or "readback differs" in meter[-1]:
                 problems.append("CS5490 교정값 " + (meter[-1].split("cs5490: ")[-1] if meter else "로그 없음"))
+        rtc_bad, rtc_text = self.rtc_recheck()
+        if rtc_bad:
+            problems.append(rtc_bad + " — RTC 크리스털(32.768 kHz)을 점검하세요")
         if problems:
             raise Abort("재부팅 후 값이 다름: " + ", ".join(problems))
-        return f"{info['current']} A, {model}, cards 2, history 0"
+        return f"{info['current']} A, {model}, cards 2, history 0, {rtc_text}"
 
     def s_serial_reboot(self, sn):
         """The number survives a reboot; then the board restarts in normal mode."""
